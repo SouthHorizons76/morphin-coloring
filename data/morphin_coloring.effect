@@ -1,0 +1,94 @@
+// Morphin Coloring - AMD display pipeline order:
+//   degamma -> temperature gamut remap (linear) -> regamma -> [dynamic contrast] -> output CSC
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform float4 temp_r;
+uniform float4 temp_g;
+uniform float4 temp_b;
+uniform float use_temp;
+
+uniform float4 csc_r;
+uniform float4 csc_g;
+uniform float4 csc_b;
+uniform float use_csc;
+
+uniform texture2d dc_lut;
+uniform float use_dc;
+
+sampler_state pointSampler {
+	Filter   = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state lutSampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float3 srgb_to_linear(float3 c)
+{
+	float3 lo = c / 12.92;
+	float3 hi = pow((c + 0.055) / 1.055, float3(2.4, 2.4, 2.4));
+	return lerp(lo, hi, step(float3(0.04045, 0.04045, 0.04045), c));
+}
+
+float3 linear_to_srgb(float3 c)
+{
+	float3 lo = c * 12.92;
+	float3 hi = 1.055 * pow(c, float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4)) - 0.055;
+	return lerp(lo, hi, step(float3(0.0031308, 0.0031308, 0.0031308), c));
+}
+
+float4 PSMorphin(VertData v_in) : TARGET
+{
+	float4 px = image.Sample(pointSampler, v_in.uv);
+	float a = px.a;
+	float3 c = (a > 0.0) ? saturate(px.rgb / a) : float3(0.0, 0.0, 0.0);
+
+	if (use_temp > 0.5) {
+		float3 l = srgb_to_linear(c);
+		l = float3(dot(temp_r.xyz, l), dot(temp_g.xyz, l), dot(temp_b.xyz, l));
+		c = linear_to_srgb(saturate(l));
+	}
+
+	if (use_dc > 0.5) {
+		float y  = dot(c, float3(0.2126, 0.7152, 0.0722));
+		float yn = dc_lut.Sample(lutSampler, float2(y * (255.0 / 256.0) + (0.5 / 256.0), 0.5)).r;
+		c = saturate(c + (yn - y));
+	}
+
+	if (use_csc > 0.5) {
+		c = float3(dot(csc_r.xyz, c) + csc_r.w,
+		           dot(csc_g.xyz, c) + csc_g.w,
+		           dot(csc_b.xyz, c) + csc_b.w);
+		c = saturate(c);
+	}
+
+	return float4(c * a, a);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSMorphin(v_in);
+	}
+}
